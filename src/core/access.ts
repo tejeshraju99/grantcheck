@@ -1,7 +1,7 @@
 import type { FieldInfo } from './fields.ts';
 import { childText, parseXml, type XmlElement } from './xml.ts';
 
-export type HolderKind = 'profile' | 'permissionset';
+export type HolderKind = 'profile' | 'permissionset' | 'mutingpermissionset' | 'permissionsetgroup';
 export type FieldLevel = 'none' | 'read' | 'edit';
 
 export const OBJECT_FLAGS = [
@@ -12,6 +12,15 @@ export type ObjectFlag = (typeof OBJECT_FLAGS)[number];
 export const FLAG_LABELS: Record<ObjectFlag, string> = {
   allowRead: 'Read', allowCreate: 'Create', allowEdit: 'Edit', allowDelete: 'Delete',
   viewAllRecords: 'View All Records', modifyAllRecords: 'Modify All Records', viewAllFields: 'View All Fields',
+};
+
+/** From Salesforce's ObjectPermissions reference: each permission needs the others to be on as well. */
+export const REQUIRES: Partial<Record<ObjectFlag, ObjectFlag[]>> = {
+  allowCreate: ['allowRead'],
+  allowEdit: ['allowRead'],
+  allowDelete: ['allowRead', 'allowEdit'],
+  viewAllRecords: ['allowRead'],
+  modifyAllRecords: ['allowRead', 'allowEdit', 'allowDelete', 'viewAllRecords'],
 };
 
 /** Sections made of a name plus on/off flags. Each value is the child element that holds the name. */
@@ -51,7 +60,7 @@ export interface AccessFile {
   other: Map<string, string[]>;
 }
 
-const FILE_PATTERN = /([^/\\]+)\.(profile|permissionset)-meta\.xml$/;
+const FILE_PATTERN = /([^/\\]+)\.(profile|permissionset|mutingpermissionset|permissionsetgroup)-meta\.xml$/;
 
 export function holderFromPath(path: string): { kind: HolderKind; name: string } | undefined {
   const match = FILE_PATTERN.exec(path);
@@ -65,7 +74,7 @@ const isTrue = (value: string | undefined) => value === 'true';
 
 export function parseAccess(source: string, path: string): AccessFile {
   const holder = holderFromPath(path);
-  if (!holder) throw new Error(`Not a profile or permission set: ${path}`);
+  if (!holder || holder.kind === 'permissionsetgroup') throw new Error(`Not a profile or permission set: ${path}`);
   const file: AccessFile = { ...holder, fields: [], objects: [], named: [], other: new Map() };
 
   for (const element of parseXml(source).children) {

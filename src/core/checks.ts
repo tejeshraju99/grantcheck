@@ -1,33 +1,27 @@
 import {
-  definitionKey, FLAG_LABELS, objectOf, parseAccess, type FieldEntry, type ObjectEntry, type ObjectFlag,
+  definitionKey, FLAG_LABELS, objectOf, REQUIRES, type AccessFile, type FieldEntry, type ObjectEntry, type ObjectFlag,
 } from './access.ts';
 import type { FieldInfo } from './fields.ts';
+import { groupAccess, parseHolder, sameName, type GroupFile, type Model } from './groups.ts';
 import { child, XmlError, type XmlElement } from './xml.ts';
 
 export type CheckId =
   | 'invalid-xml' | 'required-field' | 'unknown-field' | 'edit-without-read' | 'read-only-field'
-  | 'object-dependency' | 'duplicate-entry' | 'field-without-object';
+  | 'object-dependency' | 'duplicate-entry' | 'field-without-object'
+  | 'unknown-permission-set' | 'multiple-muting' | 'mute-without-effect';
 export type Severity = 'error' | 'warning' | 'info';
 
 export interface TextEdit { start: number; end: number; text: string }
 export interface Fix { title: string; edits: TextEdit[]; /** Changes nobody's access. */ safe: boolean }
 export interface Finding { check: CheckId; severity: Severity; message: string; start: number; end: number; fixes: Fix[] }
 
-/** From Salesforce's ObjectPermissions reference: each permission needs the others to be on as well. */
-const REQUIRES: Partial<Record<ObjectFlag, ObjectFlag[]>> = {
-  allowCreate: ['allowRead'],
-  allowEdit: ['allowRead'],
-  allowDelete: ['allowRead', 'allowEdit'],
-  viewAllRecords: ['allowRead'],
-  modifyAllRecords: ['allowRead', 'allowEdit', 'allowDelete', 'viewAllRecords'],
-};
-
 export function check(
   source: string, path: string, fields: ReadonlyMap<string, FieldInfo>, disabled: ReadonlySet<string> = new Set(),
+  model: Model = { access: [], groups: [] },
 ): Finding[] {
   let file;
   try {
-    file = parseAccess(source, path);
+    file = parseHolder(source, path);
   } catch (e) {
     if (!(e instanceof XmlError)) throw e;
     return [{ check: 'invalid-xml', severity: 'error', message: `This file is not valid XML. ${e.message}`, start: 0, end: 0, fixes: [] }];
@@ -43,6 +37,13 @@ export function check(
   const remove = (title: string, element: XmlElement, safe = false): Fix =>
     ({ title, safe, edits: [removeElement(source, element)] });
 
+  const finish = () => findings.filter((f) => !disabled.has(f.check)).sort((a, b) => a.start - b.start);
+
+  if ('members' in file) {
+    checkGroup(file, model, add, remove);
+    return finish();
+  }
+  const muting = file.kind === 'mutingpermissionset';
   const objectsInProject = new Set([...fields.keys()].map(objectOf));
 
   for (const field of file.fields) {
@@ -58,6 +59,8 @@ export function check(
         `${field.name} is not in this project. The deployment fails if the field is not in the target org either.`,
         [remove('Remove this field permission', field.element)]);
     }
+    // In a muting permission set, true means taken away, so the access rules below don't apply.
+    if (muting) continue;
     if (field.editable && info?.readOnlyBecause) {
       add('read-only-field', 'warning', field.element,
         `${field.name} can't be edited because ${info.readOnlyBecause}, so editable should be false.`,
@@ -71,7 +74,7 @@ export function check(
     }
   }
 
-  for (const object of file.objects) {
+  for (const object of muting ? [] : file.objects) {
     const missing = new Set<ObjectFlag>();
     const dependents: ObjectFlag[] = [];
     for (const flag of object.flags) {
@@ -102,6 +105,11 @@ export function check(
   duplicates(file.fields, (f) => `${f.readable}/${f.editable}`);
   duplicates(file.objects, (o) => [...o.flags].join());
 
+  if (muting) {
+    checkMutes(file, model, add, remove);
+    return finish();
+  }
+
   const readableObjects = new Set(file.objects.filter((o) => o.flags.has('allowRead')).map((o) => o.name));
   const reported = new Set<string>();
   for (const field of file.fields) {
@@ -112,7 +120,53 @@ export function check(
       `This file gives access to ${object} fields but not Read on ${object}. Users need that from another profile or permission set.`, []);
   }
 
-  return findings.filter((f) => !disabled.has(f.check)).sort((a, b) => a.start - b.start);
+  return finish();
+}
+
+type Add = (check: CheckId, severity: Severity, element: XmlElement, message: string, fixes: Fix[]) => void;
+type Remove = (title: string, element: XmlElement, safe?: boolean) => Fix;
+
+function checkGroup(group: GroupFile, model: Model, add: Add, remove: Remove) {
+  const exists = (name: string, kind: AccessFile['kind']) => model.access.some((f) => f.kind === kind && sameName(f.name, name));
+  for (const [members, kind, label] of [
+    [group.members, 'permissionset', 'permission set'], [group.muting, 'mutingpermissionset', 'muting permission set'],
+  ] as const) {
+    members.forEach((member, i) => {
+      if (members.findIndex((m) => sameName(m.name, member.name)) < i) {
+        add('duplicate-entry', 'error', member.element, `${member.name} is listed more than once.`, [remove('Remove this duplicate', member.element, true)]);
+      } else if (!member.name.includes('__') && !exists(member.name, kind)) {
+        add('unknown-permission-set', 'warning', member.element,
+          `The ${label} ${member.name} is not in this project. The deployment fails if it is not in the target org either.`,
+          [remove('Remove it from this group', member.element)]);
+      }
+    });
+  }
+  const mutes = new Set(group.muting.map((m) => m.name.toLowerCase()));
+  if (mutes.size > 1) {
+    add('multiple-muting', 'error', group.muting.at(-1)!.element, 'A permission set group can have only one muting permission set.', []);
+  }
+}
+
+/** Mutes that match nothing in any group that uses this file. */
+function checkMutes(file: AccessFile, model: Model, add: Add, remove: Remove) {
+  const groups = model.groups.filter((g) => g.muting.some((m) => sameName(m.name, file.name))).map((g) => groupAccess(g, model.access));
+  // Access from a member outside the project is unknown, so there is nothing safe to say.
+  if (!groups.length || groups.some((g) => g.missing.length)) return;
+  const sets = groups.flatMap((g) => g.sets);
+  const report = (name: string, element: XmlElement) => add('mute-without-effect', 'info', element,
+    `Nothing to mute: no permission set in ${groups.map((g) => g.group.name).join(', ')} gives this access to ${name}.`,
+    [remove('Remove this entry', element)]);
+
+  for (const f of file.fields) {
+    if (!f.readable && !f.editable) continue;
+    if (!sets.some((s) => s.fields.some((x) => x.name === f.name && ((f.readable && (x.readable || x.editable)) || (f.editable && x.editable))))) report(f.name, f.element);
+  }
+  for (const o of file.objects) {
+    if (o.flags.size && !sets.some((s) => s.objects.some((x) => x.name === o.name && [...o.flags].some((flag) => x.flags.has(flag))))) report(o.name, o.element);
+  }
+  for (const n of file.named) {
+    if (n.flags.get('enabled') === 'true' && !sets.some((s) => s.named.some((x) => x.section === n.section && x.name === n.name && x.flags.get('enabled') === 'true'))) report(n.name, n.element);
+  }
 }
 
 /** Name is always required on custom objects. */

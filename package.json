@@ -2,7 +2,7 @@
   "name": "grantcheck",
   "displayName": "GrantCheck",
   "description": "Find permission set and profile problems before you deploy, see who has access to a field, and review access changes on your branch. Works offline on Salesforce DX files.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "TejeshKonduru",
   "author": {
     "name": "Tejesh Konduru"
@@ -24,6 +24,7 @@
   "keywords": [
     "salesforce",
     "permission set",
+    "permission set group",
     "profile",
     "field-level security",
     "fls",
@@ -53,7 +54,7 @@
     "commands": [
       {
         "command": "grantcheck.checkAll",
-        "title": "Check All Profiles and Permission Sets",
+        "title": "Check All Permission Files",
         "category": "GrantCheck"
       },
       {
@@ -63,7 +64,7 @@
       },
       {
         "command": "grantcheck.whoHasAccess",
-        "title": "Who Has Access to\u2026",
+        "title": "Who Has Access to…",
         "category": "GrantCheck"
       },
       {
@@ -76,7 +77,7 @@
       "commandPalette": [
         {
           "command": "grantcheck.fixSafe",
-          "when": "resourceFilename =~ /\\.(profile|permissionset)-meta\\.xml$/"
+          "when": "resourceFilename =~ /\\.(profile|permissionset|mutingpermissionset|permissionsetgroup)-meta\\.xml$/"
         }
       ]
     },
@@ -103,7 +104,10 @@
               "read-only-field",
               "object-dependency",
               "duplicate-entry",
-              "field-without-object"
+              "field-without-object",
+              "unknown-permission-set",
+              "multiple-muting",
+              "mute-without-effect"
             ]
           },
           "description": "Checks to turn off."

@@ -1,8 +1,9 @@
 import * as vscode from 'vscode';
-import { definitionKey, holderFromPath, objectOf, parseAccess, type AccessFile } from './core/access.ts';
+import { definitionKey, holderFromPath, objectOf, type AccessFile } from './core/access.ts';
+import { groupAccess, parseHolder, toModel, type GroupAccess, type GroupFile, type Model } from './core/groups.ts';
 import { fieldKeyFromPath, parseField, type FieldInfo } from './core/fields.ts';
 
-export const ACCESS_GLOB = '**/*.{profile,permissionset}-meta.xml';
+export const ACCESS_GLOB = '**/*.{profile,permissionset,mutingpermissionset,permissionsetgroup}-meta.xml';
 const FIELD_GLOB = '**/objects/*/fields/*.field-meta.xml';
 const EXCLUDE = '**/{node_modules,.sfdx,.sf,.git}/**';
 const EXCLUDED_PATH = /\/(node_modules|\.sfdx|\.sf|\.git)\//;
@@ -14,8 +15,9 @@ export async function readText(uri: vscode.Uri): Promise<string> {
 /** What one workspace folder says about fields and access, kept current from file changes. */
 export class Project implements vscode.Disposable {
   readonly fields = new Map<string, FieldInfo>();
-  readonly access = new Map<string, { uri: vscode.Uri; file: AccessFile }>();
+  readonly access = new Map<string, { uri: vscode.Uri; file: AccessFile | GroupFile }>();
   readonly ready: Promise<void>;
+  private cachedGroups: GroupAccess[] | undefined;
   /** The same field can be defined in more than one package folder: field key, then file. */
   private readonly definitions = new Map<string, Map<string, FieldInfo>>();
   private readonly changed = new vscode.EventEmitter<vscode.Uri>();
@@ -39,13 +41,24 @@ export class Project implements vscode.Disposable {
     this.ready = this.loadAll();
   }
 
-  get files(): AccessFile[] { return [...this.access.values()].map((a) => a.file); }
+  get model(): Model { return toModel([...this.access.values()].map((a) => a.file)); }
+
+  /** Profiles and permission sets, which give access on their own. */
+  get files(): AccessFile[] { return this.model.access.filter((f) => f.kind !== 'mutingpermissionset'); }
+
+  get groups(): GroupAccess[] {
+    if (!this.cachedGroups) {
+      const { access, groups } = this.model;
+      this.cachedGroups = groups.map((g) => groupAccess(g, access));
+    }
+    return this.cachedGroups;
+  }
 
   find(glob = ACCESS_GLOB) {
     return vscode.workspace.findFiles(new vscode.RelativePattern(this.folder, glob), EXCLUDE);
   }
 
-  uriOf(file: AccessFile): vscode.Uri | undefined {
+  uriOf(file: AccessFile | GroupFile): vscode.Uri | undefined {
     return [...this.access.values()].find((a) => a.file === file)?.uri;
   }
 
@@ -82,8 +95,9 @@ export class Project implements vscode.Disposable {
         found.delete(id);
         if (text !== undefined) found.set(id, parseField(text, uri.path));
       } else if (holderFromPath(uri.path)) {
+        this.cachedGroups = undefined;
         this.access.delete(id);
-        if (text !== undefined) this.access.set(id, { uri, file: parseAccess(text, uri.path) });
+        if (text !== undefined) this.access.set(id, { uri, file: parseHolder(text, uri.path) });
       }
     } catch (e) {
       this.log.warn(`Skipped ${uri.fsPath}: ${e instanceof Error ? e.message : e}`);

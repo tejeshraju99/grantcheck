@@ -22,11 +22,12 @@ export async function detectBase(cwd: string): Promise<string | undefined> {
   return undefined;
 }
 
-/** Profiles and permission sets under cwd that differ from where this branch left the base. Paths are relative to root. */
+/** Profiles and permission sets under cwd that differ from where this branch left the base. Paths are relative to root; prefix is cwd's own path there. */
 export async function changedAccessFiles(cwd: string, commit: string) {
   const root = (await git(cwd, 'rev-parse', '--show-toplevel')).replace(/\r?\n$/, '');
+  const prefix = (await git(cwd, 'rev-parse', '--show-prefix')).replace(/\r?\n$/, '');
   const base = await git(cwd, 'merge-base', commit, 'HEAD').then((s) => s.trim(), () => commit);
-  const patterns = ['*.profile-meta.xml', '*.permissionset-meta.xml'];
+  const patterns = ['profile', 'permissionset', 'mutingpermissionset', 'permissionsetgroup'].map((kind) => `*.${kind}-meta.xml`);
 
   const files: ChangedFile[] = [];
   const diff = (await git(cwd, 'diff', '--no-ext-diff', '--no-textconv', '--name-status', '-z', '-M', base, '--', ...patterns)).split('\0');
@@ -45,7 +46,7 @@ export async function changedAccessFiles(cwd: string, commit: string) {
     const known = files.find((f) => f.path === path);
     if (known) known.status = 'changed'; else files.push({ path, status: 'added' });
   }
-  return { root, base, files };
+  return { root, prefix, base, files };
 }
 
 export const fileAt = (root: string, commit: string, path: string) => git(root, 'show', `${commit}:${path}`);

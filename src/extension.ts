@@ -1,14 +1,15 @@
 import * as vscode from 'vscode';
-import { holderFromPath, parseAccess, type AccessFile } from './core/access.ts';
+import { holderFromPath, type AccessFile } from './core/access.ts';
 import { check, safeEdits, type Finding, type Severity, type TextEdit } from './core/checks.ts';
 import { fieldKeyFromPath, objectFromPath } from './core/fields.ts';
-import { compareAccess, renderReview, type HolderReview } from './core/review.ts';
-import { whoCanAccessField, whoCanAccessObject } from './core/who.ts';
+import { parseHolder, toModel, type GroupFile } from './core/groups.ts';
+import { compareAccess, compareGroups, renderReview, type HolderReview } from './core/review.ts';
+import { whichGroups, whoCanAccessField, whoCanAccessObject } from './core/who.ts';
 import { changedAccessFiles, detectBase, fileAt, resolveCommit } from './git.ts';
-import { Project, readText } from './project.ts';
+import { ACCESS_GLOB, Project, readText } from './project.ts';
 
 const SELECTOR: vscode.DocumentSelector = [
-  { scheme: 'file', pattern: '**/*.profile-meta.xml' }, { scheme: 'file', pattern: '**/*.permissionset-meta.xml' },
+  { scheme: 'file', pattern: ACCESS_GLOB },
 ];
 const DEFINITIONS: vscode.DocumentSelector = [
   { scheme: 'file', pattern: '**/objects/*/fields/*.field-meta.xml' },
@@ -106,7 +107,7 @@ class App implements vscode.Disposable {
     if (!project) return [];
     await project.ready;
     const disabled = vscode.workspace.getConfiguration('grantcheck', uri).get<string[]>('disabledChecks', []);
-    return check(source, uri.path, project.fields, new Set(disabled));
+    return check(source, uri.path, project.fields, new Set(disabled), project.model);
   }
 
   private schedule(document: vscode.TextDocument, delay: number) {
@@ -153,7 +154,7 @@ class App implements vscode.Disposable {
   private async checkAll() {
     let total = 0;
     let files = 0;
-    await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'GrantCheck: checking profiles and permission sets' }, async () => {
+    await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'GrantCheck: checking permission files' }, async () => {
       for (const project of this.projects.values()) {
         for (const uri of await project.find()) {
           this.checkedAll.add(uri.toString());
@@ -162,7 +163,7 @@ class App implements vscode.Disposable {
         }
       }
     });
-    if (!files) return void vscode.window.showInformationMessage('GrantCheck found no profile or permission set files in this workspace.');
+    if (!files) return void vscode.window.showInformationMessage('GrantCheck found no profile, permission set or permission set group files in this workspace.');
     if (total) await vscode.commands.executeCommand('workbench.actions.view.problems');
     void vscode.window.showInformationMessage(`GrantCheck checked ${plural(files, 'file')} and found ${total ? plural(total, 'item') : 'no problems'}.`);
   }
@@ -187,7 +188,7 @@ class App implements vscode.Disposable {
   private async fixSafe() {
     const document = vscode.window.activeTextEditor?.document;
     if (!document || !holderFromPath(document.uri.path)) {
-      return void vscode.window.showInformationMessage('Open a profile or permission set file first.');
+      return void vscode.window.showInformationMessage('Open a profile, permission set or permission set group file first.');
     }
     const edits = safeEdits(await this.findings(document.getText(), document.uri));
     if (!edits.length) return void vscode.window.showInformationMessage('Nothing here can be fixed without changing access. Use the quick fixes on each problem to choose.');
@@ -220,6 +221,8 @@ class App implements vscode.Disposable {
       const count = whoCanAccessObject(object!, project.files).filter((h) => h.access).length;
       title = count ? `${plural(count, 'profile or permission set', 'profiles and permission sets')} with access` : 'No profile or permission set here gives access';
     }
+    const groups = whichGroups({ field, object }, project.groups, project.fields).filter((g) => g.access).length;
+    if (groups && !(field && project.fields.get(field)?.required)) title += `, included in ${plural(groups, 'permission set group')}`;
     const target: Target = { folder: project.folder.uri.toString(), field, object };
     return [new vscode.CodeLens(new vscode.Range(0, 0, 0, 0), { title, command: 'grantcheck.whoHasAccess', arguments: [target] })];
   }
@@ -237,7 +240,7 @@ class App implements vscode.Disposable {
       target = { folder: project.folder.uri.toString(), field: picked.field, object: picked.object };
     }
 
-    type Item = vscode.QuickPickItem & { file?: AccessFile; offset?: number };
+    type Item = vscode.QuickPickItem & { file?: AccessFile | GroupFile; offset?: number };
     const toItem = (file: AccessFile, description: string, offset?: number): Item => ({
       label: file.name, description: `${file.kind === 'profile' ? 'Profile' : 'Permission set'}${description && `, ${description}`}`, file, offset,
     });
@@ -256,6 +259,14 @@ class App implements vscode.Disposable {
       group('Has access', holders.filter((h) => h.access).map((h) => toItem(h.file, h.access, h.offset)));
       group('No access in this file', holders.filter((h) => !h.access).map((h) => toItem(h.file, '', h.offset)));
     }
+    const inGroups = whichGroups(target, project.groups, project.fields).map(({ result, access, muted, from }): Item => ({
+      label: result.group.name,
+      description: [access || 'No access', muted && `mutes ${muted}`, `from ${from.join(', ')}`].filter(Boolean).join(', '),
+      detail: result.missing.length ? `Not in this project, so not counted: ${result.missing.join(', ')}` : undefined,
+      file: result.group,
+    }));
+    // Always-required fields need no permission, so a group can't add to them.
+    if (!(target.field && project.fields.get(target.field)?.required)) group('Through a permission set group', inGroups);
     if (!items.length) return void vscode.window.showInformationMessage('GrantCheck found no profile or permission set files in this folder.');
     const choice = await vscode.window.showQuickPick(items, {
       title: `Who has access to ${target.field ?? target.object}`, placeHolder: 'Choose one to open its file', matchOnDescription: true,
@@ -286,19 +297,29 @@ class App implements vscode.Disposable {
     }
 
     await project.ready;
-    const { root, base, files } = await changedAccessFiles(cwd, commit);
+    const { root, prefix, base, files } = await changedAccessFiles(cwd, commit);
+    // Groups depend on files that didn't change too, so compare the whole project before and after.
+    const after = new Map<string, AccessFile | GroupFile>([...project.access].map(([id, a]) => [id, a.file]));
+    const before = new Map(after);
     const reviews: HolderReview[] = [];
     const unreadable: string[] = [];
     await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'GrantCheck: comparing access' }, async () => {
       for (const file of files) {
         const oldPath = file.oldPath ?? file.path;
         const oldText = file.status === 'added' ? undefined : await fileAt(root, base, oldPath);
-        const newText = file.status === 'deleted' ? undefined : await readText(vscode.Uri.joinPath(vscode.Uri.file(root), file.path));
+        const uri = vscode.Uri.joinPath(project.folder.uri, file.path.slice(prefix.length));
+        const newText = file.status === 'deleted' ? undefined : await readText(uri);
         try {
-          reviews.push(compareAccess(
-            oldText === undefined ? undefined : parseAccess(oldText.replace(/^\uFEFF/, ''), oldPath),
-            newText === undefined ? undefined : parseAccess(newText, file.path),
-            project.fields));
+          const old = oldText === undefined ? undefined : parseHolder(oldText.replace(/^\uFEFF/, ''), oldPath);
+          const now = newText === undefined ? undefined : parseHolder(newText, file.path);
+          const id = uri.toString();
+          before.delete(id);
+          after.delete(id);
+          if (old) before.set(id, old);
+          if (now) after.set(id, now);
+          // Groups and muting permission sets are covered by the group comparison below.
+          const own = (f: AccessFile | GroupFile | undefined) => f && !('members' in f) && f.kind !== 'mutingpermissionset' ? f : undefined;
+          if (own(old) || own(now)) reviews.push(compareAccess(own(old), own(now), project.fields));
         } catch (e) {
           this.log.warn(`${file.path}: ${e}`);
           unreadable.push(file.path);
@@ -308,7 +329,8 @@ class App implements vscode.Disposable {
     reviews.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
 
     const uri = vscode.Uri.from({ scheme: REVIEW_SCHEME, path: `/${project.folder.name} access changes.md` });
-    this.reviews.set(uri.toString(), renderReview(reviews, ref, unreadable));
+    this.reviews.set(uri.toString(), renderReview(reviews, ref, unreadable,
+      compareGroups(toModel(before.values()), toModel(after.values()), project.fields)));
     this.reviewChanged.fire(uri);
     await vscode.commands.executeCommand('markdown.showPreview', uri);
     const choice = await vscode.window.showInformationMessage('Access review is ready.', 'Copy as Markdown');

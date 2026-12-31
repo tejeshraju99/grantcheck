@@ -2,11 +2,12 @@ import {
   effectiveLevel, FLAG_LABELS, OBJECT_FLAGS, type AccessFile, type FieldLevel, type HolderKind, type ObjectFlag,
 } from './access.ts';
 import type { FieldInfo } from './fields.ts';
+import { groupAccess, sameName, type GroupFile, type Member, type Model } from './groups.ts';
 import { rank } from './who.ts';
 
 export type Direction = 'gained' | 'lost' | 'changed';
 export interface Change { direction: Direction; what: string; detail: string; highRisk: boolean; entryRemoved?: boolean }
-export interface HolderReview { kind: HolderKind; name: string; status: 'added' | 'deleted' | 'changed'; changes: Change[] }
+export interface HolderReview { kind: HolderKind; name: string; status: 'added' | 'deleted' | 'changed'; changes: Change[]; notes?: string[] }
 
 const RISKY_FLAGS = new Set<ObjectFlag>(['viewAllRecords', 'modifyAllRecords', 'viewAllFields']);
 const RISKY_SYSTEM = new Set([
@@ -65,6 +66,34 @@ export function compareAccess(
   return { kind: holder.kind, name: holder.name, status: !before ? 'added' : !after ? 'deleted' : 'changed', changes };
 }
 
+/** What a change to a group, its muting permission set or any of its members means for people in the group. */
+export function compareGroups(before: Model, after: Model, fields: ReadonlyMap<string, FieldInfo>): HolderReview[] {
+  const names = new Set([...before.groups, ...after.groups].map((g) => g.name));
+  return [...names].sort().flatMap((name): HolderReview[] => {
+    const old = before.groups.find((g) => g.name === name);
+    const now = after.groups.find((g) => g.name === name);
+    const was = old && groupAccess(old, before.access);
+    const is = now && groupAccess(now, after.access);
+    const notes: string[] = [];
+    if (old && now) {
+      const moved = (list: (g: GroupFile) => Member[], label: string) => {
+        const only = (a: GroupFile, b: GroupFile) => list(a).filter((m) => !list(b).some((x) => sameName(x.name, m.name))).map((m) => m.name).join(', ');
+        if (only(now, old)) notes.push(`${label} added: ${only(now, old)}.`);
+        if (only(old, now)) notes.push(`${label} removed: ${only(old, now)}.`);
+      };
+      moved((g) => g.members, 'Permission sets');
+      moved((g) => g.muting, 'Muting permission set');
+    }
+    const review = compareAccess(was?.file, is?.file, fields);
+    if (!notes.length && !review.changes.length && review.status === 'changed') return [];
+    const missing = [...new Set([...(was?.missing ?? []), ...(is?.missing ?? [])])];
+    if (missing.length) notes.push(`Not in this project, so their access is not included: ${missing.join(', ')}.`);
+    // The entry is gone from the group's total, not from a profile file.
+    review.changes.forEach((c) => { c.entryRemoved = false; });
+    return [{ ...review, notes }];
+  });
+}
+
 const ACCESS_FLAGS = new Set(['enabled', 'visible', 'accessible', 'readable']);
 const OFF: Record<string, string> = { visibility: 'None' };
 const isOff = (value: string) => ['false', 'None', 'Hidden'].includes(value);
@@ -97,10 +126,12 @@ function namedValues(file: AccessFile | undefined) {
   return new Map((file?.named ?? []).map((n) => [`${n.section}:${n.name}`, n]));
 }
 
-const KIND_LABEL: Record<HolderKind, string> = { profile: 'Profile', permissionset: 'Permission set' };
+const KIND_LABEL: Record<HolderKind, string> = {
+  profile: 'Profile', permissionset: 'Permission set', mutingpermissionset: 'Muting permission set', permissionsetgroup: 'Permission set group',
+};
 const escape = (text: string) => text.replace(/[\\`*_{}[\]<>|#]/g, '\\$&').replace(/\s+/g, ' ');
 
-export function renderReview(reviews: HolderReview[], base: string, unreadable: string[] = []): string {
+export function renderReview(reviews: HolderReview[], base: string, unreadable: string[] = [], groups: HolderReview[] = []): string {
   const shown = reviews.filter((r) => r.changes.length || r.status !== 'changed');
   const count = (d: Direction) => shown.reduce((n, r) => n + r.changes.filter((c) => c.direction === d).length, 0);
   const lines = ['# Access changes', '', `Your saved files compared with \`${base.replace(/`/g, '')}\`.`, ''];
@@ -109,21 +140,29 @@ export function renderReview(reviews: HolderReview[], base: string, unreadable: 
     lines.push('## Not compared', '', 'These files are not valid XML, so their access changes are missing below.', '');
     lines.push(...unreadable.map((p) => `- ${escape(p)}`), '');
   }
-  if (!shown.length) {
+  if (!shown.length && !groups.length) {
     lines.push(unreadable.length ? 'No access changes in the other files.' : 'No access changes.');
     return lines.join('\n') + '\n';
   }
-  lines.push(`**${count('gained')} gained, ${count('lost')} lost, ${count('changed')} other** in ${shown.length} ${shown.length === 1 ? 'file' : 'files'}.`, '');
+  if (shown.length) lines.push(`**${count('gained')} gained, ${count('lost')} lost, ${count('changed')} other** in ${shown.length} ${shown.length === 1 ? 'file' : 'files'}.`, '');
+  if (groups.length) lines.push(`${groups.length} permission set ${groups.length === 1 ? 'group is' : 'groups are'} affected. Group changes show what people in the group gain or lose in total, after muting.`, '');
 
   const risky = shown.flatMap((r) => r.changes.filter((c) => c.highRisk).map((c) => ({ r, c })));
+  // A risky grant in a permission set is already listed above, so don't repeat it for each group that holds the set.
+  const listed = new Set(risky.map(({ c }) => `${c.what}|${c.detail}`));
+  risky.push(...groups.flatMap((r) => r.changes.filter((c) => c.highRisk && !listed.has(`${c.what}|${c.detail}`)).map((c) => ({ r, c }))));
   if (risky.length) {
     lines.push('## Check these first', '', 'These grants reach many records or admin features.', '');
     lines.push(...risky.map(({ r, c }) => `- **${escape(r.name)}** (${KIND_LABEL[r.kind].toLowerCase()}): ${escape(c.what)}, ${escape(c.detail)}`), '');
   }
-  for (const review of shown) {
+  for (const review of [...shown, ...groups]) {
     const status = { added: ' (new)', deleted: ' (deleted)', changed: '' }[review.status];
     lines.push(`## ${KIND_LABEL[review.kind]}: ${escape(review.name)}${status}`, '');
-    if (!review.changes.length) { lines.push('No access is granted by this file.', ''); continue; }
+    if (review.notes?.length) lines.push(...review.notes.map((n) => `- ${escape(n)}`), '');
+    if (!review.changes.length) {
+      lines.push(review.notes?.length ? 'The access people get from this group stays the same.' : 'No access is granted by this file.', '');
+      continue;
+    }
     lines.push('| Change | Item | Detail |', '| --- | --- | --- |');
     for (const direction of ['gained', 'lost', 'changed'] as const) {
       for (const c of review.changes.filter((x) => x.direction === direction)) {
