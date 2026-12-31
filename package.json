@@ -1,0 +1,143 @@
+{
+  "name": "grantcheck",
+  "displayName": "GrantCheck",
+  "description": "Find permission set and profile problems before you deploy, see who has access to a field, and review access changes on your branch. Works offline on Salesforce DX files.",
+  "version": "0.1.0",
+  "publisher": "TejeshKonduru",
+  "author": {
+    "name": "Tejesh Konduru"
+  },
+  "license": "MIT",
+  "private": true,
+  "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#12343B",
+    "theme": "dark"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Linters",
+    "Other"
+  ],
+  "keywords": [
+    "salesforce",
+    "permission set",
+    "profile",
+    "field-level security",
+    "fls",
+    "sfdx",
+    "salesforce dx",
+    "permissions",
+    "metadata",
+    "admin",
+    "access review",
+    "security"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "workspaceContains:**/sfdx-project.json"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "GrantCheck runs git in the workspace to compare access changes."
+    },
+    "virtualWorkspaces": {
+      "supported": false,
+      "description": "GrantCheck needs files on disk and git."
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "grantcheck.checkAll",
+        "title": "Check All Profiles and Permission Sets",
+        "category": "GrantCheck"
+      },
+      {
+        "command": "grantcheck.fixSafe",
+        "title": "Fix Safe Problems in This File",
+        "category": "GrantCheck"
+      },
+      {
+        "command": "grantcheck.whoHasAccess",
+        "title": "Who Has Access to\u2026",
+        "category": "GrantCheck"
+      },
+      {
+        "command": "grantcheck.reviewChanges",
+        "title": "Review Access Changes Against a Branch",
+        "category": "GrantCheck"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "grantcheck.fixSafe",
+          "when": "resourceFilename =~ /\\.(profile|permissionset)-meta\\.xml$/"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "GrantCheck",
+      "properties": {
+        "grantcheck.baseBranch": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "Branch, tag or commit suggested first when you review access changes, for example origin/main. Leave empty to detect it."
+        },
+        "grantcheck.disabledChecks": {
+          "type": "array",
+          "default": [],
+          "uniqueItems": true,
+          "scope": "resource",
+          "items": {
+            "type": "string",
+            "enum": [
+              "required-field",
+              "unknown-field",
+              "edit-without-read",
+              "read-only-field",
+              "object-dependency",
+              "duplicate-entry",
+              "field-without-object"
+            ]
+          },
+          "description": "Checks to turn off."
+        },
+        "grantcheck.showAccessSummary": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show who has access above field and object files."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node20 --external:vscode --minify --outfile=dist/extension.js",
+    "package": "npm run typecheck && npm run build && vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "@types/vscode": "^1.90.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "saxes": "^6.0.0",
+    "typescript": "^7.1.2"
+  },
+  "preview": true,
+  "pricing": "Free",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tejeshraju99/grantcheck.git"
+  },
+  "bugs": {
+    "url": "https://github.com/tejeshraju99/grantcheck/issues"
+  },
+  "homepage": "https://github.com/tejeshraju99/grantcheck#readme"
+}
